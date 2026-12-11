@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env")
+from database import USE_POSTGRES, connect as open_database, postgres_schema_sql
+
 DB_PATH = Path(os.getenv("RIDE_LINK_DATABASE", str(BASE_DIR / "data" / "ride_link.db")))
 ADMIN_KEY = os.getenv("RIDE_LINK_ADMIN_KEY", "")
 # CORS untuk development LAN: PC/Lenovo dan HP boleh mengakses Vite dari port 5173.
@@ -49,7 +51,7 @@ app.add_middleware(
     allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Admin-Key", "Authorization"],
 )
 
 
@@ -76,7 +78,10 @@ def allocate_member_number(db: sqlite3.Connection, group_id: int, role: str, exc
 
 
 def ensure_member_id_schema(db: sqlite3.Connection) -> None:
-    columns = {row["name"] for row in db.execute("PRAGMA table_info(group_members)").fetchall()}
+    if USE_POSTGRES:
+        columns = db.table_columns("group_members")
+    else:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(group_members)").fetchall()}
     if "member_number" not in columns:
         db.execute("ALTER TABLE group_members ADD COLUMN member_number TEXT")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_group_member_number ON group_members(group_id, member_number) WHERE member_number IS NOT NULL")
@@ -108,23 +113,32 @@ def ensure_member_id_schema(db: sqlite3.Connection) -> None:
 
 @contextmanager
 def db_connection() -> Generator[sqlite3.Connection, None, None]:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    try:
+    with open_database(DB_PATH) as connection:
         yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+
+
+def ensure_member_session_schema(db) -> None:
+    if USE_POSTGRES:
+        columns = db.table_columns("member_sessions")
+        if "group_id" not in columns:
+            db.execute("ALTER TABLE member_sessions ADD COLUMN group_id BIGINT")
+        if "member_number" not in columns:
+            db.execute("ALTER TABLE member_sessions ADD COLUMN member_number TEXT")
+    else:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(member_sessions)").fetchall()}
+        if "group_id" not in columns:
+            db.execute("ALTER TABLE member_sessions ADD COLUMN group_id INTEGER")
+        if "member_number" not in columns:
+            db.execute("ALTER TABLE member_sessions ADD COLUMN member_number TEXT")
 
 
 def initialize_database() -> None:
     with db_connection() as db:
-        db.executescript(
-            """
+        if USE_POSTGRES:
+            db.executescript(postgres_schema_sql())
+        else:
+            db.executescript(
+                """
             CREATE TABLE IF NOT EXISTS touring_themes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -184,6 +198,7 @@ def initialize_database() -> None:
             );
             """
         )
+        ensure_member_session_schema(db)
         ensure_member_id_schema(db)
         db.execute("INSERT OR IGNORE INTO club_profile(id, club_name, updated_at) VALUES (1, 'RIDE LINK CLUB', ?)", (utc_now(),))
         count = db.execute("SELECT COUNT(*) AS total FROM touring_themes").fetchone()["total"]
@@ -230,9 +245,6 @@ class GroupMemberCreate(BaseModel):
 
 
 class RoomSwitchRequest(BaseModel):
-    member_name: str | None = None
-    member_number: str | None = None
-    group_id: int
     room_type: str = Field(pattern="^(general|officer|private)$")
 
 
@@ -241,6 +253,35 @@ def require_admin(x_admin_key: str | None = Header(default=None, alias="X-Admin-
         raise HTTPException(status_code=503, detail="Admin belum dikonfigurasi. Isi RIDE_LINK_ADMIN_KEY pada file backend/.env.")
     if not x_admin_key or not secrets.compare_digest(x_admin_key, ADMIN_KEY):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Kunci Admin tidak valid.")
+
+
+def require_member(authorization: str | None = Header(default=None, alias="Authorization")) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Sesi anggota diperlukan. Silakan login kembali.")
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Token sesi tidak valid.")
+    with db_connection() as db:
+        row = db.execute(
+            """SELECT ms.member_name, ms.group_id, ms.member_number, gm.role, gm.status,
+                      g.is_active AS group_active
+               FROM member_sessions ms
+               JOIN group_members gm
+                 ON gm.group_id = ms.group_id AND gm.member_number = ms.member_number
+               JOIN touring_groups g ON g.id = ms.group_id
+               WHERE ms.session_token = ?""",
+            (token,),
+        ).fetchone()
+    if row is None or not row["group_id"] or not row["member_number"]:
+        raise HTTPException(status_code=401, detail="Sesi anggota tidak ditemukan atau sudah tidak berlaku.")
+    if row["status"] != "active" or not bool(row["group_active"]):
+        raise HTTPException(status_code=403, detail="Keanggotaan sudah tidak aktif.")
+    return {
+        "member_name": row["member_name"],
+        "member_number": row["member_number"],
+        "group_id": row["group_id"],
+        "role": row["role"],
+    }
 
 
 def theme_dict(row: sqlite3.Row) -> dict:
@@ -342,21 +383,19 @@ def member_login(payload: MemberLogin) -> dict:
             if member is None:
                 raise HTTPException(status_code=403, detail="ID anggota tidak ditemukan atau tidak aktif pada grup touring ini.")
             member_name = member["member_name"]
-        elif payload.member_name:
-            member_name = payload.member_name.strip()
         else:
-            raise HTTPException(status_code=422, detail="Masukkan ID anggota dan pilih grup touring.")
+            raise HTTPException(status_code=422, detail="Login wajib menggunakan ID anggota dan grup touring.")
         token = secrets.token_urlsafe(32)
         db.execute(
-            "INSERT INTO member_sessions(member_name, theme_id, session_token, created_at) VALUES (?, ?, ?, ?)",
-            (member_name, theme["id"], token, utc_now()),
+            "INSERT INTO member_sessions(member_name, theme_id, session_token, created_at, group_id, member_number) VALUES (?, ?, ?, ?, ?, ?)",
+            (member_name, theme["id"], token, utc_now(), payload.group_id, payload.member_number.strip().upper() if payload.member_number else None),
         )
     return {
         "message": f"Selamat datang, {member_name}.",
         "member": {"name": member_name, "member_number": payload.member_number.upper() if payload.member_number else None, "group_id": payload.group_id},
         "theme": theme_dict(theme),
         "session_token": token,
-        "note": "MVP: ID anggota digunakan dalam lingkup grup touring; autentikasi PIN akan ditambahkan pada tahap keamanan.",
+        "note": "Sesi anggota terikat pada ID dan grup touring yang dipilih.",
     }
 
 
@@ -461,22 +500,25 @@ def list_group_members(group_id: int) -> dict:
 
 
 @app.post("/api/groups/{group_id}/rooms/switch")
-def switch_room(group_id: int, payload: RoomSwitchRequest) -> dict:
-    member_number = (payload.member_number or payload.member_name or "").strip().upper()
-    if not member_number:
-        raise HTTPException(status_code=422, detail="ID anggota wajib diisi.")
+def switch_room(group_id: int, payload: RoomSwitchRequest, current: dict = Depends(require_member)) -> dict:
+    if group_id != current["group_id"]:
+        raise HTTPException(status_code=403, detail="Sesi ini tidak memiliki akses ke grup tersebut.")
+    member_number = current["member_number"]
     session_key = f"{group_id}:{member_number}"
     with db_connection() as db:
-        member = db.execute("SELECT role FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'", (group_id, member_number)).fetchone()
-        if member is None:
-            raise HTTPException(status_code=403, detail="ID anggota tidak terdaftar aktif pada grup ini.")
-        if payload.room_type == "officer" and member["role"] not in OFFICER_ROLES:
+        if payload.room_type == "officer" and current["role"] not in OFFICER_ROLES:
             raise HTTPException(status_code=403, detail="Officer Room khusus petugas touring.")
         if payload.room_type == "private":
-            accepted = db.execute("SELECT id FROM room_memberships WHERE group_id = ? AND member_name = ? AND room_type = 'private' AND accepted = 1", (group_id, member_number)).fetchone()
+            accepted = db.execute(
+                "SELECT id FROM room_memberships WHERE group_id = ? AND member_name = ? AND room_type = 'private' AND accepted = 1",
+                (group_id, member_number),
+            ).fetchone()
             if accepted is None:
                 raise HTTPException(status_code=403, detail="Private Room memerlukan undangan dan persetujuan.")
-        db.execute("INSERT INTO active_room_sessions(member_name, group_id, room_type, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(member_name) DO UPDATE SET group_id=excluded.group_id, room_type=excluded.room_type, updated_at=excluded.updated_at", (session_key, group_id, payload.room_type, utc_now()))
+        db.execute(
+            "INSERT INTO active_room_sessions(member_name, group_id, room_type, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(member_name) DO UPDATE SET group_id=excluded.group_id, room_type=excluded.room_type, updated_at=excluded.updated_at",
+            (session_key, group_id, payload.room_type, utc_now()),
+        )
     return {"message": "Ruang aktif berhasil diganti.", "member_number": member_number, "group_id": group_id, "active_room": payload.room_type}
 
 
@@ -493,12 +535,10 @@ class GroupMemberUpdate(BaseModel):
 
 
 class PrivateRoomInvite(BaseModel):
-    inviter_id: str = Field(pattern="^(OF(0[1-9]|1[0-4])|ME(1[5-9]|[2-4][0-9]|50))$")
     invitee_id: str = Field(pattern="^(OF(0[1-9]|1[0-4])|ME(1[5-9]|[2-4][0-9]|50))$")
 
 
 class PrivateRoomResponse(BaseModel):
-    member_id: str = Field(pattern="^(OF(0[1-9]|1[0-4])|ME(1[5-9]|[2-4][0-9]|50))$")
     accepted: bool
 
 
@@ -560,33 +600,24 @@ def update_group_member(group_id: int, member_id: int, payload: GroupMemberUpdat
 
 
 @app.get("/api/member/groups")
-def member_groups(member_number: str | None = None, member_name: str | None = None, group_id: int | None = None) -> dict:
-    number = (member_number or "").strip().upper()
-    name = (member_name or "").strip()
-    if not number and not name:
-        raise HTTPException(status_code=422, detail="ID anggota wajib diisi.")
+def member_groups(current: dict = Depends(require_member)) -> dict:
     with db_connection() as db:
-        if number:
-            query = """SELECT g.id, g.name, g.theme_id, gm.role, gm.status, gm.member_number, gm.member_name
-                       FROM group_members gm JOIN touring_groups g ON g.id = gm.group_id
-                       WHERE gm.member_number = ? AND gm.status = 'active' AND g.is_active = 1"""
-            params: list[object] = [number]
-        else:
-            query = """SELECT g.id, g.name, g.theme_id, gm.role, gm.status, gm.member_number, gm.member_name
-                       FROM group_members gm JOIN touring_groups g ON g.id = gm.group_id
-                       WHERE gm.member_name = ? AND gm.status = 'active' AND g.is_active = 1"""
-            params = [name]
-        if group_id is not None:
-            query += " AND g.id = ?"
-            params.append(group_id)
-        query += " ORDER BY g.id DESC"
-        rows = db.execute(query, params).fetchall()
+        rows = db.execute(
+            """SELECT g.id, g.name, g.theme_id, gm.role, gm.status, gm.member_number, gm.member_name
+               FROM group_members gm JOIN touring_groups g ON g.id = gm.group_id
+               WHERE gm.group_id = ? AND gm.member_number = ?
+                 AND gm.status = 'active' AND g.is_active = 1
+               ORDER BY g.id DESC""",
+            (current["group_id"], current["member_number"]),
+        ).fetchall()
     return {"groups": [dict(row) for row in rows]}
 
 
 @app.post("/api/groups/{group_id}/rooms/private/invite", status_code=201)
-def invite_private_room_member(group_id: int, payload: PrivateRoomInvite) -> dict:
-    inviter = payload.inviter_id.strip().upper()
+def invite_private_room_member(group_id: int, payload: PrivateRoomInvite, current: dict = Depends(require_member)) -> dict:
+    if group_id != current["group_id"]:
+        raise HTTPException(status_code=403, detail="Sesi ini tidak memiliki akses ke grup tersebut.")
+    inviter = current["member_number"]
     invitee = payload.invitee_id.strip().upper()
     if inviter == invitee:
         raise HTTPException(status_code=422, detail="Undangan Private Room harus ditujukan kepada anggota lain.")
@@ -594,68 +625,100 @@ def invite_private_room_member(group_id: int, payload: PrivateRoomInvite) -> dic
         group = db.execute("SELECT id FROM touring_groups WHERE id = ? AND is_active = 1", (group_id,)).fetchone()
         if group is None:
             raise HTTPException(status_code=404, detail="Grup aktif tidak ditemukan.")
-        for number in (inviter, invitee):
-            member = db.execute("SELECT id FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'", (group_id, number)).fetchone()
-            if member is None:
-                raise HTTPException(status_code=403, detail=f"ID {number} bukan anggota aktif grup ini.")
-        existing = db.execute("""SELECT id, accepted FROM room_memberships WHERE group_id = ? AND member_name = ?
-                                AND room_type = 'private' AND invited_by = ? ORDER BY id DESC LIMIT 1""", (group_id, invitee, inviter)).fetchone()
+        member = db.execute(
+            "SELECT id FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'",
+            (group_id, invitee),
+        ).fetchone()
+        if member is None:
+            raise HTTPException(status_code=403, detail="ID tujuan bukan anggota aktif grup ini.")
+        existing = db.execute(
+            """SELECT id, accepted FROM room_memberships WHERE group_id = ? AND member_name = ?
+               AND room_type = 'private' AND invited_by = ? ORDER BY id DESC LIMIT 1""",
+            (group_id, invitee, inviter),
+        ).fetchone()
         if existing and existing["accepted"] == 1:
             return {"message": "Undangan Private Room ini sudah disetujui.", "invitation_id": existing["id"], "accepted": True}
         if existing:
             db.execute("DELETE FROM room_memberships WHERE id = ?", (existing["id"],))
-        cursor = db.execute("INSERT INTO room_memberships(group_id, member_name, room_type, invited_by, accepted, created_at) VALUES (?, ?, 'private', ?, 0, ?)", (group_id, invitee, inviter, utc_now()))
+        cursor = db.execute(
+            "INSERT INTO room_memberships(group_id, member_name, room_type, invited_by, accepted, created_at) VALUES (?, ?, 'private', ?, 0, ?)",
+            (group_id, invitee, inviter, utc_now()),
+        )
         invitation_id = cursor.lastrowid
     return {"message": f"Undangan Private Room ke {invitee} berhasil dikirim.", "invitation_id": invitation_id, "accepted": False}
 
 
 @app.get("/api/groups/{group_id}/rooms/private/invitations")
-def list_private_room_invitations(group_id: int, member_id: str | None = None, member_name: str | None = None) -> dict:
-    number = (member_id or member_name or "").strip().upper()
+def list_private_room_invitations(group_id: int, current: dict = Depends(require_member)) -> dict:
+    if group_id != current["group_id"]:
+        raise HTTPException(status_code=403, detail="Sesi ini tidak memiliki akses ke grup tersebut.")
+    number = current["member_number"]
     with db_connection() as db:
-        rows = db.execute("""SELECT rm.id, rm.group_id, rm.member_name AS member_number, rm.invited_by AS invited_by_id,
-                                   rm.accepted, rm.created_at,
-                                   target.member_name AS member_name, inviter.member_name AS invited_by
-                            FROM room_memberships rm
-                            LEFT JOIN group_members target ON target.group_id = rm.group_id AND target.member_number = rm.member_name
-                            LEFT JOIN group_members inviter ON inviter.group_id = rm.group_id AND inviter.member_number = rm.invited_by
-                            WHERE rm.group_id = ? AND rm.member_name = ? AND rm.room_type = 'private'
-                            ORDER BY rm.id DESC""", (group_id, number)).fetchall()
+        rows = db.execute(
+            """SELECT rm.id, rm.group_id, rm.member_name AS member_number, rm.invited_by AS invited_by_id,
+                      rm.accepted, rm.created_at,
+                      target.member_name AS member_name, inviter.member_name AS invited_by
+               FROM room_memberships rm
+               LEFT JOIN group_members target ON target.group_id = rm.group_id AND target.member_number = rm.member_name
+               LEFT JOIN group_members inviter ON inviter.group_id = rm.group_id AND inviter.member_number = rm.invited_by
+               WHERE rm.group_id = ? AND rm.member_name = ? AND rm.room_type = 'private'
+               ORDER BY rm.id DESC""",
+            (group_id, number),
+        ).fetchall()
     return {"invitations": [dict(row) for row in rows]}
 
 
 @app.post("/api/groups/{group_id}/rooms/private/invitations/{invitation_id}/respond")
-def respond_private_room_invitation(group_id: int, invitation_id: int, payload: PrivateRoomResponse) -> dict:
-    number = payload.member_id.strip().upper()
+def respond_private_room_invitation(
+    group_id: int, invitation_id: int, payload: PrivateRoomResponse,
+    current: dict = Depends(require_member),
+) -> dict:
+    if group_id != current["group_id"]:
+        raise HTTPException(status_code=403, detail="Sesi ini tidak memiliki akses ke grup tersebut.")
+    number = current["member_number"]
     with db_connection() as db:
-        row = db.execute("SELECT id, invited_by FROM room_memberships WHERE id = ? AND group_id = ? AND member_name = ? AND room_type = 'private'", (invitation_id, group_id, number)).fetchone()
+        row = db.execute(
+            "SELECT id, invited_by FROM room_memberships WHERE id = ? AND group_id = ? AND member_name = ? AND room_type = 'private'",
+            (invitation_id, group_id, number),
+        ).fetchone()
         if row is None:
-            raise HTTPException(status_code=404, detail="Undangan tidak ditemukan untuk ID anggota ini.")
-        active_member = db.execute("SELECT id FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'", (group_id, number)).fetchone()
-        if active_member is None:
-            raise HTTPException(status_code=403, detail="Anggota tidak aktif pada grup ini.")
+            raise HTTPException(status_code=404, detail="Undangan tidak ditemukan untuk sesi anggota ini.")
         inviter = (row["invited_by"] or "").strip().upper()
         if payload.accepted:
-            inviter_member = db.execute("SELECT id FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'", (group_id, inviter)).fetchone()
+            inviter_member = db.execute(
+                "SELECT id FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'",
+                (group_id, inviter),
+            ).fetchone()
             if not inviter or inviter_member is None:
                 raise HTTPException(status_code=403, detail="Pengundang bukan anggota aktif grup ini.")
             db.execute("UPDATE room_memberships SET accepted = 1 WHERE id = ?", (invitation_id,))
-            reciprocal = db.execute("SELECT id FROM room_memberships WHERE group_id = ? AND member_name = ? AND invited_by = ? AND room_type = 'private' ORDER BY id DESC LIMIT 1", (group_id, inviter, number)).fetchone()
+            reciprocal = db.execute(
+                "SELECT id FROM room_memberships WHERE group_id = ? AND member_name = ? AND invited_by = ? AND room_type = 'private' ORDER BY id DESC LIMIT 1",
+                (group_id, inviter, number),
+            ).fetchone()
             if reciprocal:
                 db.execute("UPDATE room_memberships SET accepted = 1 WHERE id = ?", (reciprocal["id"],))
             else:
-                db.execute("INSERT INTO room_memberships(group_id, member_name, room_type, invited_by, accepted, created_at) VALUES (?, ?, 'private', ?, 1, ?)", (group_id, inviter, number, utc_now()))
+                db.execute(
+                    "INSERT INTO room_memberships(group_id, member_name, room_type, invited_by, accepted, created_at) VALUES (?, ?, 'private', ?, 1, ?)",
+                    (group_id, inviter, number, utc_now()),
+                )
         else:
-            db.execute("UPDATE room_memberships SET accepted = 0 WHERE id = ?", (invitation_id,))
+            db.execute("DELETE FROM room_memberships WHERE id = ?", (invitation_id,))
     return {"message": "Undangan Private Room disetujui oleh kedua peserta." if payload.accepted else "Undangan Private Room ditolak.", "invitation_id": invitation_id, "accepted": payload.accepted}
 
 
 @app.get("/api/groups/{group_id}/rooms/active")
-def get_member_active_room(group_id: int, member_name: str) -> dict:
-    number = member_name.strip().upper()
+def get_member_active_room(group_id: int, current: dict = Depends(require_member)) -> dict:
+    if group_id != current["group_id"]:
+        raise HTTPException(status_code=403, detail="Sesi ini tidak memiliki akses ke grup tersebut.")
+    number = current["member_number"]
     session_key = f"{group_id}:{number}"
     with db_connection() as db:
-        row = db.execute("SELECT group_id, member_name, room_type, updated_at FROM active_room_sessions WHERE group_id = ? AND member_name = ?", (group_id, session_key)).fetchone()
+        row = db.execute(
+            "SELECT group_id, member_name, room_type, updated_at FROM active_room_sessions WHERE group_id = ? AND member_name = ?",
+            (group_id, session_key),
+        ).fetchone()
     if row is None:
         return {"active_room": None, "member_number": number, "group_id": group_id}
     return {"active_room": row["room_type"], "member_number": number, "group_id": group_id, "updated_at": row["updated_at"]}
@@ -663,37 +726,28 @@ def get_member_active_room(group_id: int, member_name: str) -> dict:
 
 # Sprint 7: LiveKit token endpoint. API secret remains server-side.
 class VoiceTokenRequest(BaseModel):
-    member_number: str = Field(min_length=4, max_length=4)
-    group_id: int
     room_type: str = Field(pattern="^(general|officer|private)$")
 
 
 @app.post("/api/voice/token")
-def create_voice_token(payload: VoiceTokenRequest) -> dict:
+def create_voice_token(payload: VoiceTokenRequest, current: dict = Depends(require_member)) -> dict:
     livekit_url = os.getenv("LIVEKIT_URL", "").strip()
     livekit_api_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     livekit_api_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
     if not (livekit_url and livekit_api_key and livekit_api_secret):
         raise HTTPException(status_code=503, detail="Konfigurasi LiveKit belum lengkap di backend/.env.")
 
-    member_number = payload.member_number.strip().upper()
-    group_id = payload.group_id
+    member_number = current["member_number"]
+    group_id = current["group_id"]
     room_type = payload.room_type
     with db_connection() as db:
-        member = db.execute(
-            "SELECT role FROM group_members WHERE group_id = ? AND member_number = ? AND status = 'active'",
-            (group_id, member_number),
-        ).fetchone()
-        if member is None:
-            raise HTTPException(status_code=403, detail="ID anggota tidak aktif pada grup ini.")
-        session_key = f"{group_id}:{member_number}"
         active = db.execute(
             "SELECT room_type FROM active_room_sessions WHERE member_name = ? AND group_id = ?",
-            (session_key, group_id),
+            (f"{group_id}:{member_number}", group_id),
         ).fetchone()
         if active is None or active["room_type"] != room_type:
             raise HTTPException(status_code=409, detail="Pilih ruang komunikasi terlebih dahulu.")
-        if room_type == "officer" and member["role"] not in OFFICER_ROLES:
+        if room_type == "officer" and current["role"] not in OFFICER_ROLES:
             raise HTTPException(status_code=403, detail="Officer Room khusus petugas touring.")
         if room_type == "private":
             accepted_rows = db.execute(
@@ -704,7 +758,9 @@ def create_voice_token(payload: VoiceTokenRequest) -> dict:
             partners = sorted({(r["invited_by"] or "").strip().upper() for r in accepted_rows if (r["invited_by"] or "").strip()})
             if not partners:
                 raise HTTPException(status_code=403, detail="Private Room memerlukan undangan yang sudah disetujui.")
-            pair = sorted([member_number, partners[-1]])
+            if len(partners) != 1:
+                raise HTTPException(status_code=409, detail="Terdapat lebih dari satu pasangan Private Room. Hubungi Admin untuk merapikan undangan.")
+            pair = sorted([member_number, partners[0]])
             room_name = f"g{group_id}-private-{pair[0]}-{pair[1]}"
         else:
             room_name = f"g{group_id}-{room_type}"
@@ -726,4 +782,3 @@ def create_voice_token(payload: VoiceTokenRequest) -> dict:
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"Gagal membuat token LiveKit: {error}")
     return {"server_url": livekit_url, "token": token, "room_name": room_name}
-

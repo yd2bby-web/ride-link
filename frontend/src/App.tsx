@@ -41,6 +41,7 @@ export default function App() {
   const [screen, setScreen] = useState<'login' | 'app'>('login')
   const [memberName, setMemberName] = useState('')
   const [memberNumber, setMemberNumber] = useState('')
+  const [sessionToken, setSessionToken] = useState('')
   const [loginMemberNumber, setLoginMemberNumber] = useState('')
   const [loginGroupId, setLoginGroupId] = useState('')
   const [publicGroups, setPublicGroups] = useState<TouringGroup[]>([])
@@ -72,6 +73,8 @@ export default function App() {
   const remoteAudioElements = useRef<Map<string, HTMLMediaElement>>(new Map())
   const selected = rooms.find((room) => room.id === activeRoom)!
   const logoSrc = club.logo_url ? `${API_BASE}${club.logo_url}${club.logo_url.includes('?') ? '&' : '?'}v=${encodeURIComponent(club.updated_at || '1')}` : ''
+
+  const memberAuthHeaders = (extra: Record<string, string> = {}) => ({ ...extra, ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}) })
 
   async function loadClub() {
     try {
@@ -299,15 +302,15 @@ export default function App() {
     finally { setSavingGroup(false) }
   }
 
-  async function loadMemberGroups(number: string, groupId: number) {
+  async function loadMemberGroups(number: string, groupId: number, tokenOverride?: string) {
     setMemberGroupLoading(true)
     try {
-      const response = await fetch(`${API_BASE}/api/member/groups?member_number=${encodeURIComponent(number)}&group_id=${groupId}`)
+      const response = await fetch(`${API_BASE}/api/member/groups`, { headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : memberAuthHeaders() })
       const data = await readJson<{ groups: MemberGroup[] }>(response)
       setMemberGroups(data.groups)
       const firstGroupId = data.groups[0]?.id ?? null
       setSelectedMemberGroupId(firstGroupId)
-      if (firstGroupId !== null) await refreshPrivateInvitations(firstGroupId, number)
+      if (firstGroupId !== null) await refreshPrivateInvitations(firstGroupId, number, tokenOverride)
       else setPrivateInvitations([])
       if (data.groups.length === 0) setNotice('ID ini belum terdaftar aktif pada grup touring yang dipilih. Hubungi Admin.')
     } catch (error) { setNotice(`Gagal memuat grup anggota: ${(error as Error).message}`) }
@@ -321,25 +324,26 @@ export default function App() {
     if (!loginThemeId) { setNotice('Belum ada tema touring aktif. Hubungi Admin.'); return }
     try {
       const response = await fetch(`${API_BASE}/api/member/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ member_number: number, group_id: Number(loginGroupId), theme_id: Number(loginThemeId) }) })
-      const data = await readJson<{ member: { name: string; member_number: string; group_id: number }; theme: TouringTheme }>(response)
+      const data = await readJson<{ member: { name: string; member_number: string; group_id: number }; theme: TouringTheme; session_token: string }>(response)
+      setSessionToken(data.session_token)
       setMemberName(data.member.name)
       setMemberNumber(data.member.member_number)
       setActiveTheme(data.theme)
       setScreen('app')
       setNotice(`Selamat datang, ${data.member.name} · ${data.member.member_number}. Tema aktif: ${data.theme.name}`)
-      await loadMemberGroups(data.member.member_number, data.member.group_id)
+      await loadMemberGroups(data.member.member_number, data.member.group_id, data.session_token)
     } catch (error) { setNotice(`Login gagal: ${(error as Error).message}`) }
   }
 
 
-  async function refreshPrivateInvitations(groupId = selectedMemberGroupId, name = memberNumber) {
+  async function refreshPrivateInvitations(groupId = selectedMemberGroupId, name = memberNumber, tokenOverride?: string) {
     if (!groupId || !name.trim()) {
       setPrivateInvitations([])
       return
     }
     setPrivateBusy(true)
     try {
-      const response = await fetch(`${API_BASE}/api/groups/${groupId}/rooms/private/invitations?member_id=${encodeURIComponent(name)}`)
+      const response = await fetch(`${API_BASE}/api/groups/${groupId}/rooms/private/invitations`, { headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : memberAuthHeaders() })
       const data = await readJson<{ invitations: PrivateInvitation[] }>(response)
       setPrivateInvitations(data.invitations || [])
     } catch (error) {
@@ -367,8 +371,8 @@ export default function App() {
     try {
       const response = await fetch(`${API_BASE}/api/groups/${selectedMemberGroupId}/rooms/private/invite`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ inviter_id: memberNumber, invitee_id: invitee }),
+        headers: memberAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ invitee_id: invitee }),
       })
       const data = await readJson<{ message?: string }>(response)
       setPrivateInviteeName('')
@@ -386,8 +390,8 @@ export default function App() {
     try {
       const response = await fetch(`${API_BASE}/api/groups/${selectedMemberGroupId}/rooms/private/invitations/${invitation.id}/respond`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ member_id: memberNumber, accepted }),
+        headers: memberAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ accepted }),
       })
       const data = await readJson<{ message?: string }>(response)
       setNotice(data.message || (accepted ? 'Undangan diterima.' : 'Undangan ditolak.'))
@@ -411,8 +415,8 @@ export default function App() {
       }
       const response = await fetch(`${API_BASE}/api/groups/${selectedMemberGroupId}/rooms/switch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ member_number: memberNumber, group_id: selectedMemberGroupId, room_type: room.id }),
+        headers: memberAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ room_type: room.id }),
       })
       await readJson<{ message: string; active_room: RoomId }>(response)
       setActiveRoom(room.id)
@@ -429,8 +433,8 @@ export default function App() {
     try {
       const response = await fetch(`${API_BASE}/api/voice/token`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ member_number: memberNumber, group_id: selectedMemberGroupId, room_type: activeRoom }),
+        headers: memberAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ room_type: activeRoom }),
       })
       const data = await readJson<{ server_url: string; token: string; room_name: string }>(response)
       const room = new LiveKitRoom({ adaptiveStream: true, dynacast: true })
@@ -519,7 +523,7 @@ export default function App() {
         <div className="top-actions"><span className="connection-pill"><span className="status-dot"/> API CONNECTED</span>{screen === 'app' && <button className="icon-button desktop-settings" onClick={openAdmin} aria-label="Pengaturan Admin"><Settings size={19}/></button>}<button className="icon-button mobile-menu" onClick={() => setMenuOpen(!menuOpen)} aria-label="Menu">{menuOpen ? <X/> : <Menu/>}</button></div>
       </header>
 
-      {menuOpen && <div className="mobile-menu-panel"><button onClick={() => { openAdmin(); setMenuOpen(false) }}><Settings size={17}/> Admin · Profil Klub & Tema</button><button onClick={() => { setScreen('login'); setMenuOpen(false); void loadPublicThemes(); void loadPublicGroups() }}><LogIn size={17}/> Halaman Login</button></div>}
+      {menuOpen && <div className="mobile-menu-panel"><button onClick={() => { openAdmin(); setMenuOpen(false) }}><Settings size={17}/> Admin · Profil Klub & Tema</button><button onClick={() => { setSessionToken(''); setMemberName(''); setMemberNumber(''); setMemberGroups([]); setPrivateInvitations([]); setScreen('login'); setMenuOpen(false); void loadPublicThemes(); void loadPublicGroups() }}><LogIn size={17}/> Halaman Login</button></div>}
 
       {screen === 'login' ? (
         <section className="login-wrap">
@@ -615,7 +619,7 @@ export default function App() {
              <p>{voiceConnected ? (voiceSpeaking ? 'Mikrofon aktif · audio dikirim' : 'Audio terhubung · mikrofon standby') : 'Hubungkan audio terlebih dahulu'}</p>
            </div></section>
           <section className="quick-status"><div className="quick-status-item"><Bluetooth size={17}/><span>Audio device</span><strong>Not connected</strong></div><div className="quick-status-item"><Wifi size={17}/><span>Network</span><strong>{voiceConnected ? 'Connected' : 'Not connected'}</strong></div><div className="quick-status-item"><Signal size={17}/><span>Voice service</span><strong>{voiceConnected ? 'LiveKit Online' : 'Standby'}</strong></div></section>
-          <div className="back-login-row"><button onClick={() => { setScreen('login'); void loadPublicThemes(); void loadPublicGroups(); void loadClub() }}>← Kembali ke Login</button></div>
+          <div className="back-login-row"><button onClick={() => { setSessionToken(''); setMemberName(''); setMemberNumber(''); setMemberGroups([]); setPrivateInvitations([]); setScreen('login'); void loadPublicThemes(); void loadPublicGroups(); void loadClub() }}>← Kembali ke Login</button></div>
         </>
       )}
 
