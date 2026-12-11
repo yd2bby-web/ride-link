@@ -40,3 +40,12 @@ Thumbs.db
 backend/app/Backup/
 backend/backup/
 frontend/src/backup/
+
+# Local backups and source archives
+backup/
+*.zip
+*_before_cloud.py
+*_before_stageB.py
+*_before_cloud.txt
+*_before_stageB.txt
+*.tsbuildinfo

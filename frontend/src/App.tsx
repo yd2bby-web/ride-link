@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Room as LiveKitRoom, RoomEvent, Track } from 'livekit-client'
-import { RadioTower, Heart, Users, ShieldCheck, Settings, Bluetooth, Wifi, Signal, Mic, ChevronRight, Menu, X, LockKeyhole, Radio, CircleHelp, CalendarDays, LogIn, Shield, Save, Plus, RefreshCw, Check, Upload, Image as ImageIcon, UserPlus, UsersRound, UserCog, Trash2 } from 'lucide-react'
+import { RadioTower, Heart, Users, ShieldCheck, Settings, Bluetooth, Wifi, Signal, Mic, ChevronRight, Menu, X, LockKeyhole, Radio, CircleHelp, CalendarDays, LogIn, Shield, Save, Plus, RefreshCw, Check, Upload, Image as ImageIcon, UserPlus, UsersRound, Trash2 } from 'lucide-react'
 
 type RoomId = 'private' | 'general' | 'officer'
 type Room = { id: RoomId; title: string; subtitle: string; description: string; color: string; icon: typeof Heart; access: string }
@@ -302,7 +302,7 @@ export default function App() {
     finally { setSavingGroup(false) }
   }
 
-  async function loadMemberGroups(number: string, groupId: number, tokenOverride?: string) {
+  async function loadMemberGroups(number: string, _groupId: number, tokenOverride?: string) {
     setMemberGroupLoading(true)
     try {
       const response = await fetch(`${API_BASE}/api/member/groups`, { headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : memberAuthHeaders() })
